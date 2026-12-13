@@ -283,7 +283,25 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
         flushed = ver.commit_flush(ce);
         if (hook != nullptr) (*hook)();
-        rank_ahead();   // the host waits on the drafts from here
+        // The verified window has retired its expert reads. MTP and commit
+        // have private weights/state. Never start a new ranking round early.
+        if (flushed && batch_adapt && slots_running_ == 1 && !multi_gpu && !peer.valid()
+            && !pipe_batch_on && ba_thr.finished() && pending.empty() && !refill_advanced_ && xq_stage != 0) {
+            ba_join();   // the worker records adapt_ev, so join before querying it
+            if (cudaEventQuery(adapt_ev) == cudaSuccess) {
+                const auto start = Clock::now();
+                if (!advance_refill()) {
+                    flushed = false;
+                    ce = "an adaptive refill failed during MTP";
+                    return;
+                }
+                refill_advanced_ = true;
+                ++refill_overlap_;
+                refill_overlap_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            }
+        } else if (!refill_advanced_) {
+            rank_ahead();
+        }
     });
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);

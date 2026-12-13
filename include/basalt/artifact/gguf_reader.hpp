@@ -64,6 +64,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q4_K";
     case 13:
         return "Q5_K";
+    case 1006: return "MXFP6_E2M3";
+    case 1007: return "MXFP6_E3M2";
     case 14:
         return "Q6_K";
     case 15:
@@ -177,6 +179,7 @@ inline const char* ggml_type_name(uint32_t t) {
 
 // Block geometry: (elements per block, bytes per block). Q2_0 is 64/18, from the file's own offset brackets.
 inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
+    if (t == 1006 || t == 1007) { elems = 32; bytes = 25; return true; }
     switch (t) {
     case 0:
         elems = 1;

@@ -1,3 +1,4 @@
+#include "basalt/kernels/mxfp6.hpp"
 // src/models/qwen4exp/decode/layer_ops.cpp - the GDN and MoE layer operations and the quantized projection dispatch.
 #include "basalt/core/device_copy.hpp"
 #include "layer_internal.hpp"
@@ -99,7 +100,13 @@ st_begin(layer, 8, stream);
     }
     st_end(layer, 8, stream);
 // ---- 2. qkv = wqkv @ x, with the activation THIS layer's `attn_qkv` asks for
-st_begin(layer, 9, stream);    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;    st_end(layer, 9, stream);
+st_begin(layer, 9, stream);
+const bool mx_pair = mx6(w_qkv->native_type) && w_gate->native_type == w_qkv->native_type;
+if (mx_pair) {
+    mx6_pack(mixed,w_qkv->native_q8_1,(int)g.n_embd,1,stream);
+    mx6_mm(w_qkv->native_type,w_qkv->native_data,w_qkv->native_q8_1,b.qkv,(int)g.n_embd,(int)C,1,stream,
+           nullptr,w_gate->native_data,b.z,(int)g.ssm_value_dim);
+} else if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;    st_end(layer, 9, stream);
 // ---- 3. conv, then SiLU on the WHOLE conv output - before the q|k|v split, which is what
 //         the Python reference says and what makes the split a reshape rather than a copy.
 st_begin(layer, 10, stream);
@@ -152,7 +159,7 @@ st_begin(layer, 12, stream);
 // it live at the end of the alpha/beta/gate line above, because the gate and the step are one sequence.
 // ---- 7. z, then y = rms_norm(o) * ssm_norm * sigmoid(z).  SIGMOID, not SiLU.
 // qkv's native quantize of `mixed` is still in the shared q8_1 scratch: nothing native ran in between.
-if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
+if (!mx_pair && !gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
                     w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
 try {
     if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
@@ -165,7 +172,11 @@ st_begin(layer, 15, stream);
     if (!w_out->native_data) {
         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
-    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
+    }
+    if (mx6(w_out->native_type)) {
+        mx6_pack(b.y,w_out->native_q8_1,(int)g.ssm_value_dim,1,stream);
+        mx6_mm(w_out->native_type,w_out->native_data,w_out->native_q8_1,out,(int)g.ssm_value_dim,(int)g.n_embd,1,stream);
+    } else if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
 // ================================ the MoE block ================================
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2,
 // x_bf16

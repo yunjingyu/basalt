@@ -19,6 +19,7 @@
 #include "basalt/prefill/q8_gemm.hpp"
 
 namespace basalt::prefill {
+namespace mmq { class Context; }
 
 class Gemm {
 public:
@@ -92,6 +93,8 @@ public:
     /// Products of one FP16 X [T][K] with Q8_0 matrices on the int8 tensor cores (prefill/q8_gemm.hpp): X rounded per
     /// 32 values into the bound plane once, each W's codes and scales moved into planes in the scratch (in row slices
     /// when it cannot hold them all), the FP32 sums stored, added or rounded once to BF16 by `epi`.
+    // Q6_K GDN projections share a single Q8_1 activation plane. False if the shape or scratch cannot fit.
+    bool gdn_q6(mmq::Context& ctx, const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n);
     void q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n, prefill::q8::Epilogue epi);
 
     /// Y = X . W^T on the int8 tensor cores (prefill/i8_gemm.hpp): X (`x_type` 1 FP16, 2 BF16) rounded to int8 per

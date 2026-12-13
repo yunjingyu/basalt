@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
+#include "basalt/kernels/mxfp6.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -150,9 +151,10 @@ bool iq_mmvq_mma_available() { return mmvq_mma_sms() > 0; }
 long iq_mmvq_mma_launches() { return g_mmvq_mma_launches.load(std::memory_order_relaxed); }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
-bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 30; }   // Q6_K: the embedding and the expert gate/up
+bool embed_type_supported(int t) noexcept { return mx6(t) || is_iq(t) || t == 14 || t == 30; }   // Q6_K: the embedding and the expert gate/up
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
+    if (mx6(t)) return size_t(n / 32) * 25;
     switch (t) {
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
@@ -219,6 +221,19 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 
 namespace {
 // a block per token, four warps taking its 256-value blocks in turn (a warp a block, as the lane layout of dq_dispatch wants)
+// Lookup touches only selected rows. Decode the 6-bit field at its real position in the row.
+__global__ void mx6_lookup(int m, const uint8_t* table, const uint8_t* hot, int64_t n_hot, size_t stride,
+                           const int32_t* ids, int K, float* out) {
+    int tok = ids ? ids[blockIdx.x] : 0;
+    auto* row = (tok < n_hot ? hot : table) + size_t(tok)*stride;
+    for (int i=threadIdx.x; i<K; i+=blockDim.x) {
+        int pos=i*6/8, q=((row[pos] | (row[pos+1]<<8)) >> (i*6%8)) & 63;
+        int e=(q&31)>>m, bias=(1<<(4-m))-1;
+        float mant=(e!=0)+float(q&((1<<m)-1))/(1<<m);
+        int scale=int(row[K*3/4+i/32])-127;
+        out[blockIdx.x*K+i]=ldexpf((q&32)?-mant:mant,scale+(e?e:1)-bias);
+    }
+}
 __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* __restrict__ table, const uint8_t* __restrict__ hot,
                                   int64_t n_hot, size_t row_bytes, const int32_t* __restrict__ tokens, int64_t n_embd,
                                   float* __restrict__ y) {
@@ -236,6 +251,12 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
     if (n_tok <= 0) return;
     if (n_embd % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_embed_rows: bad arguments"); std::exit(1); }
     if (hot == nullptr) n_hot = 0;
+    if (mx6(t)) {
+        mx6_lookup<<<(unsigned)n_tok,128,0,(cudaStream_t)stream>>>(t==1006?3:2,(const uint8_t*)table,
+            (const uint8_t*)hot,n_hot,row_bytes,tokens,(int)n_embd,out);
+        check("mx6_lookup");
+        return;
+    }
     // a block a token: the grid is a token count (at most 2^31 - 1), not limited as a grid's y dimension is
     embed_rows_kernel<<<(unsigned) n_tok, 128, 0, (cudaStream_t) stream>>>(
         t, (const uint8_t*) table, (const uint8_t*) hot, n_hot, row_bytes, tokens, n_embd, out);
@@ -244,6 +265,11 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
     if (n % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_dequant_f32: bad arguments"); std::exit(1); }
+    if (mx6(t)) {
+        mx6_lookup<<<1,128,0,(cudaStream_t)stream>>>(t==1006?3:2,(const uint8_t*)src,nullptr,0,0,nullptr,(int)n,dst);
+        check("mx6_lookup_single");
+        return;
+    }
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
     check("iq_dequant_f32");
 }

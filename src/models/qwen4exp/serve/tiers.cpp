@@ -595,6 +595,7 @@ bool Engine::xq_advance(bool wait) {
 }
 
 bool Engine::xq_drain() {
+    refill_advanced_ = false;   // an intervening prefill or resize owns the remaining phases
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
     xq_settle();

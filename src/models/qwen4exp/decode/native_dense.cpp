@@ -1,3 +1,4 @@
+#include "basalt/kernels/mxfp6.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/loader.hpp"
@@ -295,7 +296,30 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 file_plan.add(it);
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, where, std::move(own)});
+                int type = (int) tensor.type;
+                const int k = (int)ref.ne0, n = (int)ref.ne1;
+                if ((type == 1006 || type == 1007) && n % 64 == 0 &&
+                    ((k == 2048 && (tensor.name.ends_with(".attn_qkv.weight") || tensor.name.ends_with(".attn_gate.weight"))) ||
+                     (k == 4096 && tensor.name.ends_with(".ssm_out.weight")))) {
+                    type += 2;
+                    file_plan.after_reads([where, k, n, load_dev](std::string& msg) {
+                        int previous;
+                        if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(load_dev) != cudaSuccess) {
+                            msg = "MXFP6 retile device selection failed";
+                            return false;
+                        }
+                        try { basalt::kernels::mx6_retile(where, k, n); }
+                        catch (const std::exception& e) {
+                            cudaSetDevice(previous);
+                            msg = std::string("MXFP6 retile: ") + e.what();
+                            return false;
+                        }
+                        if (cudaSetDevice(previous) == cudaSuccess) return true;
+                        msg = "MXFP6 retile device restore failed";
+                        return false;
+                    });
+                }
+                pending.push_back(Pending{&ref, type, bytes, where, std::move(own)});
             }
         }
         if (pending.empty() && !g_elsewhere.empty()) return true;   // every matrix has its int8 copy

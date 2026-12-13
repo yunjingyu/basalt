@@ -18,6 +18,34 @@ uint64_t Engine::row_hash(int c, int t) {
     return h;
 }
 
+// Only finish a phase already scheduled by a previous round. The same worker
+// and stream fences apply whether the phase lands here or inside a solo draft.
+bool Engine::advance_refill() {
+    const int was = xq_stage;
+    const bool ok = xq_advance(true);
+    // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
+    // for them while the worker runs them
+    if (ok && was == 1 && xq_stage == 2) {
+        if (std::function<void()> copies = ver.take_post_launch()) {
+            if (basalt::core::diagnostics().decode_timing) {
+                ba_thr.run([this, copies = std::move(copies)] {
+                    const auto start = Clock::now();
+                    copies();
+                    adapt_worker_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  Clock::now() - start).count(), std::memory_order_relaxed);
+                });
+            } else {
+                ba_thr.run(std::move(copies));
+            }
+            ba_job = true;
+        }
+    }
+    if (!ok) return false;
+    std::string perr;
+    if (!ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+    return true;
+}
+
 // Before each round of the shared engine: the adaptive tier follows what all the slots' rows route (a round every
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
@@ -87,36 +115,25 @@ bool Engine::round_begin(int running, std::string& e) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
+        if (ba_win % 256 == 0 && refill_overlap_) {
+            basalt::log::info("basalt batch", "%lld refill phases during MTP, %.3f ms of host work",
+                              (long long) refill_overlap_, refill_overlap_ms_);
+            refill_overlap_ = 0;
+            refill_overlap_ms_ = 0;
+        }
         // each step lands at its window count, whether or not the copies are done (the window waits for them): which
         // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
         // finish would change a row's bits from run to run
-        if (ba_job) {
+        if (!refill_advanced_ && ba_job) {
             Host::mark(-1);
             ba_join();
             Host::mark(Host::kAdaptJoin);
         }
         {
-            if (xq_stage != 0) {
-                const int was = xq_stage;
-                ok = xq_advance(true);
-                // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
-                // for them while the worker runs them
-                if (ok && was == 1 && xq_stage == 2) {
-                    if (std::function<void()> copies = ver.take_post_launch()) {
-                        if (basalt::core::diagnostics().decode_timing) {
-                            ba_thr.run([this, copies = std::move(copies)] {
-                                const auto start = Clock::now();
-                                copies();
-                                adapt_worker_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                              Clock::now() - start).count(), std::memory_order_relaxed);
-                            });
-                        } else {
-                            ba_thr.run(std::move(copies));
-                        }
-                        ba_job = true;
-                    }
-                }
-                acted = true;
+            if (refill_advanced_) {
+                refill_advanced_ = false;
+            } else if (xq_stage != 0) {
+                ok = advance_refill();
             } else if (ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();

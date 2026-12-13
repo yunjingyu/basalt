@@ -1,3 +1,4 @@
+#include "basalt/kernels/mxfp6.hpp"
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -18,8 +19,25 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-    // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native Q6_K blocks, the FP16 product's)
-    if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
+    auto q6 = [](const core::WeightRef* w) { return !w->i8 && w->native_type == 14 && w->native_data; };
+    auto tc = [&](const uint16_t* x, int64_t k, const Gemm::Q8Out* out, int n) {
+        if (!mmq::built()) return false;
+        if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
+        return m.gemm.gdn_q6(*m.mmq_ctx, x, T, k, out, n);
+    };
+    const Gemm::Q8Out qz[] = {{wqkv->native_data, wqkv->ne1, m.qkv, 0}, {wg->native_data, wg->ne1, m.z, 0}};
+    const bool use_mx = kernels::mx6(wqkv->native_type);
+    if (use_mx != kernels::mx6(wg->native_type) || (use_mx && (wqkv->ne0 != wg->ne0 || wqkv->native_type != wg->native_type))) {
+        err = "MXFP6 GDN requires compatible QKV and gate matrices";
+        return false;
+    }
+    if (use_mx) {
+        kernels::mx6_prefill_pair(wqkv->native_type, wqkv->native_data, wg->native_data, m.mixed_h, m.qkv, m.z,
+                                  (int)wqkv->ne0, (int)wqkv->ne1, (int)wg->ne1, (int)T,
+                                  m.gemm.scratch(), 2 * m.gemm.scratch_elems(), m.cs);
+    }
+    const bool packed = q6(wqkv) && q6(wg) && wqkv->ne0 == wg->ne0 && tc(m.mixed_h, wqkv->ne0, qz, 2);
+    if (!use_mx && !packed && !dense_proj(m.gemm, wqkv->i8 == nullptr, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
                     err, i8::Epilogue::StoreBF16))
         return false;
     if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
@@ -35,7 +53,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
-    if (!g.native_dense) {
+    if (wo->i8 != nullptr) {
         // the norm writes ssm_out's int8 activations into the bound plane
         void* plane = m.gemm.i8_plane();
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
@@ -43,12 +61,23 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                             i8::plane_scales(plane, T, K));
         if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
             return false;
+    } else if (kernels::mx6(wo->native_type)) {
+        // Reuse the 2-byte-per-value norm buffer for K32-major 36-byte blocks.
+        if (!m.yn || wo->ne0 != K) {
+            err = "MXFP6 GDN output workspace or shape mismatch";
+            return false;
+        }
+        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, m.yn);
+        kernels::mx6_prefill_packed(wo->native_type, wo->native_data, m.yn, m.bo, (int)K, (int)wo->ne1, (int)T, m.cs);
     } else {
-        // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
+        // Native weights: feed the norm's FP16 rows to the Q6_K packer or the generic projection.
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, m.yn, nullptr, (int) HV, nullptr, nullptr);
         bf16_to_f16(m.yn, m.yn, T * K, m.cs);
-        if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
+        const Gemm::Q8Out out{wo->native_data, wo->ne1, m.bo, 0};
+        if (!(q6(wo) && tc(m.yn, wo->ne0, &out, 1)) &&
+            !dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
             return false;
     }
     ++gdn_index;

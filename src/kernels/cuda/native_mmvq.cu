@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "basalt/kernels/mxfp6.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -621,7 +622,7 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
+    return mx6(ggml_type) || ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == kNativeI8Row;
@@ -632,6 +633,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
         validate_planes_shape(n_in, 1, 32);
         if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
         return std::size_t(n_in) * std::size_t(n_out) + 4 * std::size_t(n_out);
+    }
+    if (mx6(ggml_type)) {
+        if (n_in <= 0 || n_in % 128 || n_out <= 0) throw std::invalid_argument("MXFP6 invalid weight dimensions");
+        return size_t(n_in / 32) * 25 * n_out;
     }
     int block_elems, block_bytes;
     switch (ggml_type) {
@@ -661,6 +666,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    if (mx6(ggml_type)) return mx6_decode(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
     // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
     // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);

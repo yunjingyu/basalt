@@ -545,6 +545,10 @@ private:
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);
     void rank_ahead();
+    bool advance_refill();
+    bool refill_advanced_{};  // next round already consumed one phase during the preceding solo draft
+    int64_t refill_overlap_{};
+    double refill_overlap_ms_{};
     bool adapt();
     void xq_settle();
     bool xq_round();

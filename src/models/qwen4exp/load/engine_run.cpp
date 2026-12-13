@@ -148,7 +148,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 if (n.ends_with(tail)) return true;
             return false;
         };
-        o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
+        // Scratch is needed if any projection uses block weights. Execution selects
+        // each product from its own WeightRef, including mixed GDN/QSA packs.
+        o.native_dense = false;
+        for_each_index_name(srcs.dense_index, [&](const std::string& n) {
+            if (!i8_names.count(n) && basalt::core::NativeDense::projection_name(n)) o.native_dense = true;
+        });
         o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
     }

@@ -405,11 +405,42 @@ def convert(a) -> None:
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
             mtp_lost = mtp_lost_matrices(base, base_meta) if base is not None and mtp_gguf is None else []
+            restored_mtp = {}
+            if mtp_lost and all(k.startswith("mtp.") for k in mtp_lost):
+                import numpy as np
+                # The engine chooses one HC mode for the whole model. Supply the
+                # draft matrices in BF16 so it can prepare every layer as HC8.
+                mtp_data = bytearray(base.read("mtp/dense"))
+                index = base.read("mtp/dense.index").rstrip() + b"\n"
+                offset, _ = base.section("hc_fp8")
+                with open(a.sections_from, "rb") as inp:
+                    for name in mtp_lost:
+                        row = base_meta["hc_fp8"]["tensors"][name]
+                        r, c = row["rows"], row["cols"]
+                        inp.seek(offset + row["codes"])
+                        code = np.frombuffer(inp.read(r*c), np.uint8).reshape(r, c)
+                        exponent = (code >> 3) & 15
+                        frac = code & 7
+                        value = np.ldexp(np.where(exponent, 8 + frac, frac).astype(np.float32),
+                                         np.maximum(exponent, 1).astype(int) - 10)
+                        inp.seek(offset + row["scales"])
+                        scale = (np.frombuffer(inp.read(2*r), "<u2").astype("<u4") << 16).view("<f4")
+                        raw = (np.where(code & 128, -value, value) * scale[:, None]).astype("<f4").view("<u4")
+                        bf16 = ((raw + 32767 + ((raw >> 16) & 1)) >> 16).astype("<u2")
+                        mtp_data.extend(bytes((-len(mtp_data)) % 256))
+                        index += f"{name[4:]} bf16 {r} {c} {len(mtp_data)} {bf16.nbytes}\n".encode()
+                        mtp_data.extend(bf16.tobytes())
+                restored_mtp = {"mtp/dense": mtp_data, "mtp/dense.index": index}
+                mtp_lost = []
             if base is not None:
                 prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
                 if mtp_lost:
                     print(mtp_lost_note(a.sections_from), flush=True)
                 for name in base.names():
+                    if name in restored_mtp:
+                        job.bytes(name, restored_mtp[name])
+                        copied.append(name)
+                        continue
                     if mtp_lost and name in MTP_LAYER_SECTIONS:
                         continue
                     # the block drafters (hy4flash's DFly 2, qwen4exp's DFlash 2) read the model's own hidden states and

@@ -102,8 +102,10 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         decode_events().record(DecodeEvents::kDraftPost, cs_);
         (void) cudaStreamQuery(cs_);
         decode_gaps().mark(7);
-        run_launch_hook();
+        // commit_defer already advanced the anchor history. Queue its SSD
+        // read before host output and expert ranking consume the draft interval.
         prefetch_ple(tokens[a]);
+        run_launch_hook();
         if (async_) {   // fire-and-forget: the caller's stream waits on done_event(), the host reads nothing here
             chain_steps_ = 1;   // the first mapped id is available after done_event() for DMTP PLE prefetch
             cs_busy_ = true;   // the next round's staging syncs the stream first

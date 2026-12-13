@@ -1,3 +1,4 @@
+#include "basalt/kernels/mxfp6.hpp"
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
@@ -149,7 +150,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         return h;
     };
-    const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
+    const auto* qkv_mx = is_qsa_layer(g,l) ? nullptr : v.get("attn_qkv.weight");
+    const bool read_q8 = dec_hc && hc_fused_q8_rows_ok() && !(qkv_mx && kernels::mx6(qkv_mx->native_type));
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
     const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
@@ -212,7 +214,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 comb_def = false;
             }
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
-            h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
+            h.next_early = mid_ok || ((read_q8 || (qkv_mx && kernels::mx6(qkv_mx->native_type) && !gs_ring)) &&
+                           (kernels::dense_tc_pair_mask() & 16) &&
                            !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read

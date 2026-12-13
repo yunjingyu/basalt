@@ -1,4 +1,5 @@
 #include <vector>
+#include "basalt/prefill/moe_mmq.hpp"
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -776,6 +777,65 @@ __global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uin
 }
 unsigned blocks_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
 }  // namespace
+
+namespace {
+// MMQ D4 layout: 128 activations per warp, four float scales followed by 128 signed bytes.
+// Rows are contiguous within each K tile. No intermediate FP32 activation matrix.
+struct alignas(16) GdnD4 { float d[4]; char4 q[32]; };
+static_assert(sizeof(GdnD4) == 144);
+__global__ void gdn_pack_q8(const __half* x, GdnD4* dst, int rows, int k) {
+    const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
+    if (w >= rows * (k / 128)) return;
+    const int row = w / (k / 128), tile = w % (k / 128);
+    const auto* in = x + w * 128 + lane * 4;
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(in));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(in + 2));
+    float peak = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y)));
+#pragma unroll
+    for (int j = 4; j; j >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, j));
+    const float inv = peak > 0 ? 127.f / peak : 0.f;
+    auto& out = dst[tile * rows + row];
+    if (!(lane % 8)) out.d[lane / 8] = peak / 127.f;
+    out.q[lane] = make_char4(__float2int_rn(a.x * inv), __float2int_rn(a.y * inv),
+                             __float2int_rn(b.x * inv), __float2int_rn(b.y * inv));
+}
+} // namespace
+
+bool Gemm::gdn_q6(mmq::Context& ctx, const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n) {
+    constexpr int q6 = 14;
+    if (!X || !scratch_ || !nat_ || K <= 0 || K % 512 || T <= 0) return false;
+    int64_t batch = std::min<int64_t>(T, 2 * scratch_elems_ / mmq::q8_bytes(1, K));
+    for (int i = 0; i < n; ++i) {
+        if (!outs[i].W_blocks || !outs[i].N || !mmq::fits(q6, outs[i].N)) return false;
+        batch = std::min(batch, nat_elems_ / outs[i].N);
+    }
+    if (!batch) return false;
+    static thread_local bool reported[2] = {};
+    if (!reported[n == 2]) {
+        basalt::log::info("basalt", "GDN Q6_K dense MMQ: %d projection(s), K=%lld, batch=%lld", n,
+                          (long long)K, (long long)batch);
+        reported[n == 2] = true;
+    }
+    const auto stream = (cudaStream_t) stream_;
+    for (int64_t t = 0; t < T; t += batch) {
+        const auto m = std::min(batch, T - t);
+        gdn_pack_q8<<<blocks_of(m * K / 4), 256, 0, stream>>>(
+            (const __half*) X + t * K, (GdnD4*) scratch_, (int)m, (int)K);
+        for (int i = 0; i < n; ++i) {
+            const auto& o = outs[i];
+            // One dense matrix, no expert gather or row permutation. MMQ unpacks each
+            // 256-code tile to signed bytes in shared memory with its 16 original d*scales.
+            mmq::Product p{};
+            p.w = o.W_blocks; p.type = q6; p.w_rows = o.N; p.w_cols = K;
+            p.n = 1; p.xq = scratch_; p.total_rows = p.max_rows = m;
+            p.dst = nat_; p.ld_dst = o.N;
+            ctx.run(p, stream_);
+            const auto ld = o.ldy > 0 ? o.ldy : o.N;
+            narrow_bf16_kernel<<<blocks_of(m * o.N), 256, 0, stream>>>(nat_, (uint16_t*)o.Y + t * ld, m, o.N, ld);
+        }
+    }
+    return true;
+}
 
 void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                        int64_t ldy) {

@@ -1,3 +1,4 @@
+#include <cuda_fp8.h>
 // src/kernels/cuda/gdn_window.cu - see include/basalt/kernels/gdn_window.hpp: the recurrence stage.
 //
 // Built with the flags of verify_kernels.cu, whose kernels it fuses: gdn_conv_l2_multi (conv1d + SiLU + q/k L2
@@ -170,6 +171,16 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
     const float yv = oc * scale * gam * act;
     if (a.y) a.y[(size_t) t * value_dim + head * S + col] = yv;
     if (a.y16) a.y16[(size_t) t * value_dim + head * S + col] = __bfloat16_as_ushort(__float2bfloat16_rn(yv));
+    if (a.output_mx8) {
+        float peak = fabsf(yv);
+#pragma unroll
+        for (int j=16;j;j>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,j));
+        const unsigned e=unsigned(max(1,min(254,127+int(ceilf(log2f(fmaxf(peak/448.f,0x1p-126f)))))));
+        unsigned* dst=(unsigned*)a.yq + ((size_t)t*(value_dim/32)+head*(S/32)+rank)*9;
+        if (!lane) dst[0]=e;
+        ((uint8_t*)(dst+1))[lane]=__nv_cvt_float_to_fp8(yv*__uint_as_float((254-e)<<23),__NV_SATFINITE,__NV_E4M3);
+        return;
+    }
     float amax = fabsf(yv), sum = yv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {

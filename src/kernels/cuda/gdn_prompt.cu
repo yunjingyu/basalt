@@ -1,3 +1,4 @@
+#include "mx_activation.cuh"
 // src/kernels/cuda/gdn_prompt.cu - the prompt path's GDN (include/basalt/kernels/gdn_prompt.hpp): gates, conv, and the
 // gated delta rule in chunks of 16 tokens on the tensor cores.
 // Per chunk and key head, gdn_prepare_kernel convolves q/k and builds the L2-normalized BF16 q/k packet, and per value
@@ -504,7 +505,7 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 // BF16 (yn16) with the token's largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).  Half: into
 // the FP16 copy (y16) and the FP32 rows (yn), either may be null.  I8: the token's row of an i8_gemm plane
 // (prefill/i8_rows.cuh), the codes at codes + t * HV * S and the scale at scales[t].
-enum class NormOut { E4M3, I8, Bf16, Half };
+enum class NormOut { MX, E4M3, I8, Bf16, Half };
 constexpr int kNormWarps = 16;
 template <class In, NormOut Out, int HV>
 __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(const In* __restrict__ z,
@@ -537,13 +538,23 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             w[k] = sp;
         }
         const float ss = w[0] + w[1] + w[2] + w[3];
+        float scaled_mx[4];
+        unsigned exponents = 0;
         const float inv = rsqrtf(ss / (float) S + eps);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int col = lane + 32 * k;
             const float zv = ld1(z + base + col);
             const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
-            if constexpr (Out == NormOut::Half) {
+            if constexpr (Out == NormOut::MX) {
+                // Preserve the original BF16 -> half rounding before block quantization.
+                const float f = __half2float(__float2half_rn(__bfloat162float(__float2bfloat16_rn(val))));
+                // The bit patterns of nonnegative floats are ordered as unsigned integers.
+                const unsigned mag = __float_as_uint(fmaxf(fabsf(f), 0.f));
+                const unsigned d = mx_activation::prompt_scale(__reduce_max_sync(0xffffffffu, mag));
+                exponents |= d << (8 * k);
+                scaled_mx[k] = f * __uint_as_float((254 - d) << 23);
+            } else if constexpr (Out == NormOut::Half) {
                 if (y16) y16[base + col] = __half_as_ushort(__float2half_rn(val));
                 if (yn) yn[base + col] = val;
             } else if constexpr (Keep) {
@@ -555,8 +566,21 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
                 m = fmaxf(m, fabsf(__bfloat162float(bv)));
             }
         }
+        if constexpr (Out == NormOut::MX) {
+            // Each lane owns one column of four K32 blocks. Transpose the four
+            // bytes within a quad to store whole words in the two K128 planes.
+            const unsigned packed = mx_activation::fp8(scaled_mx[0], scaled_mx[1], scaled_mx[2], scaled_mx[3]);
+            const unsigned sel = 0x40 + 0x11 * (lane & 3);
+            const unsigned a = __shfl_sync(0xffffffffu, packed, 0, 4);
+            const unsigned b = __shfl_sync(0xffffffffu, packed, 1, 4);
+            const unsigned c = __shfl_sync(0xffffffffu, packed, 2, 4);
+            const unsigned d = __shfl_sync(0xffffffffu, packed, 3, 4);
+            auto* word = mx_activation::prompt_word(codes, gridDim.x, head, t, lane / 4, lane & 3);
+            *word = __byte_perm(__byte_perm(a, b, sel), __byte_perm(c, d, sel), 0x5410);
+            if (!lane) *mx_activation::prompt_scales(codes, HV, gridDim.x, head, t) = exponents;
+        }
     }
-    if constexpr (Out != NormOut::Half) {
+    if constexpr (Out != NormOut::Half && Out != NormOut::MX) {
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
         if (lane == 0) red[warp] = m;
@@ -693,7 +717,7 @@ template <class In, int HV>
 void recurrence_impl(float* state, float* history, const In* qkv, const float* conv_w, const float* gate,
                      const float* beta, const In* z, const float* gamma, float eps, void* work, __nv_bfloat16* y, uint16_t* y16,
                      int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale,
-                     uint16_t* yn16 = nullptr, float* rowmax = nullptr, int8_t* yq = nullptr, float* yq_scale = nullptr) {
+                     uint16_t* yn16 = nullptr, float* rowmax = nullptr, int8_t* yq = nullptr, float* yq_scale = nullptr, void* mx_act = nullptr) {
     if (T > 0) {
         constexpr int C = conv_channels<HV>();
         const cudaStream_t s = (cudaStream_t) stream;
@@ -720,7 +744,10 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         // the history after the chunk, once both kernels have read the one before it
         gdn_conv_hist_kernel<In, HV><<<C / 128, 128, 0, s>>>(history, qkv, T);
         constexpr unsigned NT = kNormWarps * 32;
-        if (yq)
+        if (mx_act)
+            gdn_out_norm_token_kernel<In, NormOut::MX, HV><<<(unsigned) T, NT, 0, s>>>(
+                z, gamma, eps, y, static_cast<uint8_t*>(mx_act), nullptr, nullptr, nullptr, nullptr, nullptr, act);
+        else if (yq)
             gdn_out_norm_token_kernel<In, NormOut::I8, HV><<<(unsigned) T, NT, 0, s>>>(
                 z, gamma, eps, y, reinterpret_cast<uint8_t*>(yq), yq_scale, nullptr, nullptr, nullptr, nullptr, act);
         else if (y8)
@@ -752,15 +779,15 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
-                         int8_t* yq, float* yq_scale) {
+                         int8_t* yq, float* yq_scale, void* mx_act) {
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
     if (v_heads == 32)
         recurrence_impl<__nv_bfloat16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
-                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale, mx_act);
     else
         recurrence_impl<__nv_bfloat16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
-                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale, mx_act);
 }
 
 void gdn_prompt_warm() {

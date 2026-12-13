@@ -97,7 +97,7 @@ class Qwen4Exp(Arch):
         drop = set(range(n - k, n))
         layer = lambda name: int(m.group(1)) if (m := re.match(r"blk\.(\d+)\.", name)) else None
         for L in sorted(drop):
-            if not any(name.startswith(f"blk.{L}.nextn.") for name in model.where):
+            if any(layer(name) == L for name in model.where) and not any(name.startswith(f"blk.{L}.nextn.") for name in model.where):
                 raise ConvertError(f"blk.{L} is a next-n layer by qwen4exp.nextn_predict_layers but has no blk.{L}.nextn.* tensors")
         gone = [name for name in model.where if layer(name) in drop]
         for name in gone:

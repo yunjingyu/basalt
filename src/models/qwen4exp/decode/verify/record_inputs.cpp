@@ -4,6 +4,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -33,7 +35,9 @@ bool Verifier::WindowRecorder::ple_fork() {
         cudaStreamWaitEvent(v_.ple_s2_, v_.ev_ple_val_, 0);
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s2_);
         cudaEventRecord(v_.ev_ple_val_, v_.ple_s2_);
-        bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
+        // Use the same row projection as the inline path. Only the PLE branch owns
+        // ple_q8_ and ple_key_, so layer 0 can still use xq_ and xn_ concurrently.
+        ple_key_rows(v_.ple_, (int) T, ss.ple.w, v_.ple_key_, v_.ple_q8_, v_.ple_s_);
         cudaStreamWaitEvent(v_.ple_s_, v_.ev_ple_val_, 0);
         cudaEventRecord(v_.ev_ple_join_, v_.ple_s_);
     } catch (const std::exception& e) {
@@ -50,9 +54,12 @@ bool Verifier::WindowRecorder::inputs() {
     // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked once no mid chain is
     // left before layer 1's join (ple_fork), so its spin kernel never holds an SM the mid chain needs; in the
     // zero-doorbell graph too, where ar_handoff raises the rows' flag with its own
+    const auto& pw = ss.ple.w;
+    const bool side_key = pw.key_bf16 != nullptr ||
+        (pw.key_native_type == 8 && pw.key_native_data != nullptr && v_.ple_q8_ != nullptr && native_mmvq_multi_exact());
     ple_side = ple_on && !v_.batch_rec_ && (dm || v_.ar_on()) && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
                           v_.ple_s_ != nullptr && v_.ple_s2_ != nullptr && v_.ev_ple_val_ != nullptr && v_.ev_ple_fork_ != nullptr && v_.ev_ple_join_ != nullptr &&
-                          ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr;
+                          side_key && pw.value_bf16 != nullptr;
     if (!v_.batch_rec_) v_.ple_side_[v_.ar_off_ ? 1 : 0] = ple_side;
     ple_open = false;
     if (ple_side && v_.lb_ == 1 && !ple_fork()) return false;

@@ -10,10 +10,10 @@ using namespace detail;
 bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                                               const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done) {
     // the shared expert and its scalar gate
-    if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+    if (!dense_proj(m.gemm, wsg->i8 == nullptr, v, m.mixed_h, T,
                     {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
         return false;
-    if (!g.native_dense) {
+    if (wsd->i8 != nullptr) {
         // the SwiGLU straight into the down product's int8 activations
         swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs);
         if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err, i8::Epilogue::StoreBF16))

@@ -130,7 +130,7 @@ class SourceModel:
         resolved_arch = for_architecture(arch_name).name
         allowed_prefixes = STANDARD_META_PREFIXES | {resolved_arch} | ({arch_name} if isinstance(arch_name, str) and arch_name else set())
         for p, g in zip(self.paths, self.files):
-            unknown_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] not in allowed_prefixes)
+            unknown_keys = sorted(k for k in g.metadata if k != "quantization.packing.plan_sha256" and k.split(".", 1)[0] not in allowed_prefixes)
             if unknown_keys:
                 shown = ", ".join(unknown_keys[:4]) + (f", and {len(unknown_keys) - 4} more" if len(unknown_keys) > 4 else "")
                 raise ConvertError(f"{p.name}: unsupported GGUF metadata ({shown})")
@@ -358,6 +358,12 @@ class Experts:
                 raise ConvertError("layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, self.n_expert))
             per = [t.expected_bytes() // self.n_expert for t in ts]
             blob = sum(per)
+            if all(t.type_id == 40 for t in ts):
+                for name in names:
+                    scale = T[name.replace(".weight", ".scale")]
+                    if scale.type_id != 0 or list(scale.shape) != [self.n_expert]:
+                        raise ConvertError("invalid NVFP4 expert scale: " + name)
+                blob += 16
             self.layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, names, ts[1].type_id))
             offset += blob * self.n_expert
         self.total = offset
@@ -366,6 +372,8 @@ class Experts:
         """v5; v7 (a sixth column, the up rows' type) only when a layer's gate and up differ in type, so every other
             model stays readable by engines from before v7."""
         mixed = any(gt != ut for _, gt, _, _, _, _, ut in self.layout)
+        if all(gt == dt == ut == 40 for _,gt,dt,_,_,_,ut in self.layout):
+            return nvfp4_layout_text(self.n_expert, self.total, [row[:5] for row in self.layout])
         if not mixed:
             head = ("# experts v5: layer gu_type d_type offset blob_bytes (n_expert %d, total %d)\n"
                     % (self.n_expert, self.total))
@@ -380,6 +388,11 @@ class Experts:
         """The blobs layer by layer, `group` experts at a time: each expert is [gate | up | down] of its slices."""
         for l, gt, dt, off, blob, names, _ in self.layout:
             arrays = [self.model.bytes(n).reshape(self.n_expert, -1) for n in names]
+            if gt == dt == 40:
+                scales = np.zeros((self.n_expert, 4), dtype="<f4")
+                for col, name in enumerate(names):
+                    scales[:, col] = self.model.bytes(name.replace(".weight", ".scale")).view("<f4")
+                arrays.append(scales.view(np.uint8))
             for s in range(0, self.n_expert, group):
                 yield np.concatenate([a[s:s + group] for a in arrays], axis=1).tobytes()
 

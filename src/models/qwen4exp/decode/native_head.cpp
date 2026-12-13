@@ -1,3 +1,4 @@
+#include "basalt/kernels/mxfp6.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -203,6 +204,9 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         if (i8p_ != nullptr) {   // W8A8 on the int8 head's planes (the activations rounded once, from the floats)
             basalt::kernels::w8a8_quantize(mixed, scratch_, n_in_, 1, stream);
             basalt::kernels::i8p_head(i8p_, n_in_, n_out_, scratch_, 1, logits, stream);
+        } else if (basalt::kernels::mx6(type_)) {
+            basalt::kernels::mx6_pack(mixed,scratch_,n_in_,1,stream);
+            basalt::kernels::mx6_mm(type_,weights_,scratch_,logits,n_in_,n_out_,1,stream);
         } else if (type_ == 13) {
             basalt::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else if (planes_) {
