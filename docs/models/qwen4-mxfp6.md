@@ -24,4 +24,4 @@ Measured with CUDA 13.2 on an RTX 5060 Ti 16 GB (SM120), Windows, Visual Studio 
 | `src/kernels/cuda/native_mmvq.cu`, `iq_kernels.cu`, `src/models/qwen4exp/prefill/*` | Per-tensor choice of the row-INT8, FP8 or block path in prefill, so a pack may mix formats; Q6_K linear attention through MMQ |
 | `src/models/qwen4exp/decode/*` | Loading the `mxfp6`, `dense_i8` and `hc_fp8` sections, the joined verify projection, the PLE key path, the draft head indexing the main head |
 | `src/models/qwen4exp/serve/*` | Finished expert-swap steps are applied during MTP instead of at the next round |
-| `tools/convert/*` | Converter options used to build the first-stage pack from a QB2 GGUF (`--sections-from`, `--compat-bf16`) |
+| `tools/convert/*` | The converter takes a QB2 GGUF whose routed experts are NVFP4 (GGUF type 40 with per-expert scales) and, with `--sections-from`, rebuilds the MTP hyper-connection rows in BF16 from the base pack's FP8 section |
